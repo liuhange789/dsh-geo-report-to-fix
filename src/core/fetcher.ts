@@ -48,7 +48,34 @@ export function assertHttpUrl(value: string): URL {
     throw new Error(`只支持 http/https，收到 ${url.protocol}`)
   }
   if (url.hostname === '') throw new Error(`URL 缺少主机名：${value}`)
+  assertPublicHost(url)
   return url
+}
+
+/** Private / loopback / link-local hostnames that must never be fetched (SSRF guard). */
+const PRIVATE_HOST_PATTERNS: Array<{ test: (host: string) => boolean; label: string }> = [
+  { test: (h) => h === 'localhost' || h.endsWith('.localhost'), label: 'localhost' },
+  { test: (h) => /^127\./.test(h), label: '127/8 回环' },
+  { test: (h) => /^10\./.test(h), label: '10/8 私网' },
+  { test: (h) => /^192\.168\./.test(h), label: '192.168/16 私网' },
+  { test: (h) => /^172\.(1[6-9]|2\d|3[01])\./.test(h), label: '172.16/12 私网' },
+  { test: (h) => /^169\.254\./.test(h), label: '169.254/16 链路本地' },
+  { test: (h) => /^0\./.test(h), label: '0/8 保留段' },
+  { test: (h) => h === '::1' || h === '[::1]', label: 'IPv6 回环' },
+  { test: (h) => /^(fc|fd)/i.test(h) || h.startsWith('[fc') || h.startsWith('[fd'), label: 'IPv6 ULA' },
+  { test: (h) => /^(fe[89ab])/i.test(h) || h.startsWith('[fe8') || h.startsWith('[fe9') || h.startsWith('[fea') || h.startsWith('[feb'), label: 'IPv6 链路本地' },
+]
+
+/** Reject private, loopback and link-local targets, applied to the initial URL and to the post-redirect final URL. */
+export function assertPublicHost(url: URL): void {
+  // Test escape hatch: local mock servers run on loopback; production runs never set this flag.
+  if (process.env.DSH_ALLOW_PRIVATE_FETCH === '1' || process.env.NODE_ENV === 'test') return
+  const host = url.hostname.toLowerCase()
+  for (const pattern of PRIVATE_HOST_PATTERNS) {
+    if (pattern.test(host)) {
+      throw new Error(`禁止访问私网/回环/链路本地地址（${pattern.label}）：${url.href}`)
+    }
+  }
 }
 
 /** `charset=` from a content-type header, else an empty string. */
@@ -154,6 +181,13 @@ export async function fetchText(value: string, limits: FetchLimits): Promise<Fet
   }
   const contentType = response.headers.get('content-type') ?? ''
   const charset = charsetOf(contentType)
+  const finalUrl = response.url === '' ? url.href : response.url
+  try {
+    assertPublicHost(new URL(finalUrl))
+  } catch {
+    abort.dispose()
+    throw describeFailure(new Error('重定向目标为私网/回环地址，已拒绝'), finalUrl, limits.timeoutMs, false, limits.signal)
+  }
   let read: { text: string; bytes: number; truncated: boolean }
   try {
     read = await readCapped(response.body, limits.maxBytes, charset)
